@@ -54,10 +54,11 @@ def required_env(name):
 def load_state():
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not STATE_PATH.exists():
-        return {"seen": []}
+        return {"seen": [], "seen_phones": []}
     data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
     if not isinstance(data.get("seen"), list):
         raise RuntimeError("Некорректный формат data/seen.json")
+    data.setdefault("seen_phones", [])
     return data
 
 
@@ -88,11 +89,19 @@ def clean_text(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def has_phone(text):
-    return bool(PHONE_RE.search(text))
+def extract_phone(text):
+    m = PHONE_RE.search(text)
+    if not m:
+        return None
+    digits = re.sub(r"\D", "", m.group(0))
+    if len(digits) == 11 and digits[0] in ("7", "8"):
+        digits = digits[1:]
+    if len(digits) == 10:
+        return digits
+    return None
 
 
-def collect_posts(token, known_keys):
+def collect_posts(token, known_keys, known_phones):
     cutoff = datetime.now(MOSCOW) - timedelta(hours=MAX_AGE_HOURS)
     collected = []
     errors = []
@@ -115,7 +124,11 @@ def collect_posts(token, known_keys):
                 if len(text) < 50:
                     continue
 
-                if not has_phone(text):
+                phone = extract_phone(text)
+                if not phone:
+                    continue
+
+                if phone in known_phones:
                     continue
 
                 collected.append({
@@ -124,6 +137,7 @@ def collect_posts(token, known_keys):
                     "created": created,
                     "text": text,
                     "url": f"https://vk.com/wall{owner_id}_{post_id}",
+                    "phone": phone,
                 })
             time.sleep(0.35)
         except Exception as exc:
@@ -135,7 +149,6 @@ def collect_posts(token, known_keys):
 
 
 def send_to_max(token, chat_id, text):
-    """Отправляет сообщение в MAX. Возвращает True при успехе."""
     resp = session.post(
         MAX_API,
         headers={
@@ -164,8 +177,9 @@ def main():
 
     state = load_state()
     known_keys = set(state["seen"])
+    known_phones = set(state.get("seen_phones", []))
 
-    posts, errors = collect_posts(vk_token, known_keys)
+    posts, errors = collect_posts(vk_token, known_keys, known_phones)
 
     if not posts:
         print("Новых вакансий с телефоном нет.")
@@ -176,23 +190,26 @@ def main():
     print(f"Найдено вакансий с телефоном: {len(posts)}")
 
     sent = 0
+    sent_keys = []
+    sent_phones = []
+
     for post in posts:
         text = f"{post['text']}\n\nИсточник: {post['url']}"
-        # Обрезаем до 4000 символов (лимит MAX)
         if len(text) > 4000:
             text = text[:3999] + "…"
 
         try:
             send_to_max(max_token, chat_id, text)
             sent += 1
-            print(f"Отправлено: {post['key']}")
-            time.sleep(0.6)  # лимит MAX: 2 сообщения/сек
+            sent_keys.append(post["key"])
+            sent_phones.append(post["phone"])
+            print(f"Отправлено: {post['key']} (тел. {post['phone']})")
+            time.sleep(0.6)
         except Exception as exc:
             print(f"WARN: не удалось отправить {post['key']}: {exc}", file=sys.stderr)
 
-    # Сохраняем только те, что реально отправлены (или все, чтобы не долбить повторно?)
-    # Лучше сохранять все найденные, чтобы не пытаться снова при ошибке сети
-    state["seen"] = (state["seen"] + [p["key"] for p in posts])[-5000:]
+    state["seen"] = (state["seen"] + sent_keys)[-5000:]
+    state["seen_phones"] = (state.get("seen_phones", []) + sent_phones)[-5000:]
     save_state(state)
 
     print(f"Итого отправлено: {sent} из {len(posts)}")
