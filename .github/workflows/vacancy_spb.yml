@@ -35,14 +35,23 @@ jobs:
 
       - name: Install Russian Trusted CA certificates
         run: |
-          sudo curl -fsSL "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt" \
-            -o /usr/local/share/ca-certificates/russian_trusted_root_ca.crt
-          sudo curl -fsSL "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt" \
-            -o /usr/local/share/ca-certificates/russian_trusted_sub_ca.crt
-          sudo update-ca-certificates
-          cat /usr/local/share/ca-certificates/russian_trusted_root_ca.crt \
-              /usr/local/share/ca-certificates/russian_trusted_sub_ca.crt \
-              > /tmp/russian_ca_bundle.pem
+          curl -fsSL -A "Mozilla/5.0" "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt" -o /tmp/root.crt
+          curl -fsSL -A "Mozilla/5.0" "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt" -o /tmp/sub.crt
+
+          if ! grep -q "BEGIN CERTIFICATE" /tmp/root.crt; then
+            echo "ERROR: root.crt не PEM"
+            head -c 200 /tmp/root.crt
+            exit 1
+          fi
+
+          if ! grep -q "BEGIN CERTIFICATE" /tmp/sub.crt; then
+            echo "ERROR: sub.crt не PEM"
+            head -c 200 /tmp/sub.crt
+            exit 1
+          fi
+
+          cat /tmp/root.crt /tmp/sub.crt > /tmp/russian_ca_bundle.pem
+          openssl x509 -in /tmp/russian_ca_bundle.pem -noout -subject
 
       - name: Run agent
         run: python agent.py
