@@ -39,7 +39,7 @@ MAX_QUEUE = 500
 
 SLOTS = (
     (7, 0), (9, 0), (11, 0), (13, 0), (15, 0),
-    (17, 0), (18, 0), (19, 38), (20, 0), (21, 0),
+    (17, 0), (18, 0), (19, 48), (20, 0), (21, 0),
 )
 SLOT_WINDOW_MINUTES = 15
 
@@ -58,8 +58,15 @@ STOP_WORDS = [
     "тбанк",
 ]
 
+PLACEHOLDER_MARKERS = (
+    "<текст",
+    "<следующий",
+    "текст вакансии после обработки",
+    "следующий абзац с информацией",
+)
+
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/10.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/11.0"
 
 
 def required_env(name):
@@ -295,20 +302,25 @@ def vibe_rewrite_vacancy(vibe_url, vibe_token, model, text, max_tokens=512):
         "профессии, о которой вакансия. Стиль: photorealistic, natural lighting, "
         "professional look, high detail. Обязательно добавь: "
         "'No text, no letters, no numbers, no logos, no watermarks, no signs.'\n"
+        "ВАЖНО: в полях rewritten_text и image_prompt должны быть РЕАЛЬНЫЕ "
+        "значения из текста вакансии, а не примеры и не заглушки в угловых "
+        "скобках. Не копируй шаблон.\n"
         "Верни строго JSON без markdown: "
-        '{"rewritten_text": "<текст с абзацами через \\n\\n>", "image_prompt": "<prompt>"}'
+        '{"rewritten_text": "текст вакансии", "image_prompt": "prompt для картинки"}'
     )
+
+    print(f"[DEBUG] длина текста для LLM: {len(text)}", file=sys.stderr)
 
     args = {
         "type": "text",
         "model": model,
-        "prompt": prompt,
+        "prompt": prompt + "\n\nТекст вакансии:\n" + text,
         "max_tokens": max_tokens,
         "idempotency_key": str(uuid.uuid4()),
     }
 
     est = mcp_call(vibe_url, vibe_token, "estimate_generation", {
-        "type": "text", "model": model, "prompt": prompt,
+        "type": "text", "model": model, "prompt": args["prompt"],
     }, timeout=60)
     print(f"[VIBE estimate] {mcp_text(est)[:300]}")
 
@@ -447,12 +459,17 @@ def send_to_max(token, chat_id, text, image_url=None):
 
 # ---------- Основной цикл ----------
 
+def has_placeholder(text):
+    lowered = text.lower()
+    for marker in PLACEHOLDER_MARKERS:
+        if marker in lowered:
+            return True
+    if "<" in text and ">" in text:
+        return True
+    return False
+
+
 def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_token, chat_id):
-    """
-    Перебирает очередь, пока не найдёт вакансию с рерайтом >= 50 символов.
-    Возвращает (processed, sent_item, remaining_queue).
-    processed — сколько вакансий просмотрено/удалено из очереди.
-    """
     processed = 0
     while queue:
         item = queue.pop(0)
@@ -474,6 +491,10 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
         rewritten = rewritten.strip()
         if len(rewritten) < 50:
             print(f"WARN: рерайт слишком короткий ({len(rewritten)} символов), пропускаем", file=sys.stderr)
+            continue
+
+        if has_placeholder(rewritten):
+            print("WARN: рерайт содержит плейсхолдеры/заглушки, пропускаем", file=sys.stderr)
             continue
 
         # Телефон гарантированно в тексте
@@ -506,7 +527,6 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
             return processed, item, queue
         except Exception as exc:
             print(f"WARN: не удалось отправить {item['key']}: {exc}", file=sys.stderr)
-            # возвращаем в начало очереди, чтобы попробовать снова
             queue.insert(0, item)
             return processed, None, queue
 
