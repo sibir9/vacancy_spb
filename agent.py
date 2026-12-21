@@ -52,7 +52,7 @@ STOP_WORDS = [
 ]
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/3.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/4.0"
 
 
 def required_env(name):
@@ -109,6 +109,7 @@ def get_wall_posts(domain, token):
 def clean_text(text):
     text = re.sub(r"(?:https?://|vk\.ru/)\S+", "", text)
     text = re.sub(r"\[([^|\]]+)\|([^\]]+)\]", r"\2", text)
+    text = re.sub(r"#\w+", "", text)  # убираем хештеги
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -130,6 +131,17 @@ def has_stop_word(text):
         if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", lowered):
             return True
     return False
+
+
+def format_paragraphs(text):
+    """Разбивает текст на абзацы по 2 предложения."""
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    if len(sentences) <= 2:
+        return text
+    paragraphs = []
+    for i in range(0, len(sentences), 2):
+        paragraphs.append(" ".join(sentences[i:i + 2]))
+    return "\n\n".join(paragraphs)
 
 
 def collect_posts(token, known_keys, known_phones):
@@ -186,7 +198,6 @@ def collect_posts(token, known_keys, known_phones):
 
 
 def send_to_max(token, chat_id, text):
-    """chat_id — в URL (query), text — в теле JSON."""
     url = f"{MAX_API}?chat_id={chat_id}"
     resp = session.post(
         url,
@@ -228,7 +239,6 @@ def main():
 
     existing_queue_keys = {item.get("key") for item in queue}
 
-    # 1) Сбор новых вакансий и добавление в очередь (без дублей)
     posts, errors = collect_posts(vk_token, known_keys, known_phones)
     if posts:
         print(f"Новых вакансий найдено: {len(posts)}")
@@ -251,7 +261,6 @@ def main():
         if errors:
             print(f"Ошибок источников: {len(errors)}")
 
-    # 2) Отправка одной вакансии из очереди
     if not queue:
         print("Очередь пуста, отправлять нечего.")
         state["queue"] = []
@@ -259,7 +268,7 @@ def main():
         return
 
     item = queue.pop(0)
-    text = f"{item['text']}\n\nИсточник: {item['url']}"
+    text = format_paragraphs(item["text"])
     if len(text) > 4000:
         text = text[:3999] + "…"
 
