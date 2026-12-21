@@ -186,6 +186,8 @@ def send_to_max(token, chat_id, text):
         time.sleep(2)
         return send_to_max(token, chat_id, text)
 
+    if resp.status_code >= 400:
+        print(f"[MAX] status={resp.status_code}, body={resp.text[:500]}", file=sys.stderr)
     resp.raise_for_status()
     data = resp.json()
     if data.get("success") is False:
