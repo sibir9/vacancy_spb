@@ -256,12 +256,11 @@ def collect_posts(token, known_keys, known_phones):
 # ---------- Время ----------
 
 def slot_key(dt):
-    return f"{dt:%Y-%m-%d}_{dt.hour:02d}:00"
-
+    return f"{dt:%Y-%m-%d}_{dt.hour:02d}:{dt.minute:02d}"
 
 def current_slot(now):
-    for hour in SLOTS:
-        slot = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    for hour, minute in SLOTS:
+        slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if slot <= now <= slot + timedelta(minutes=SLOT_WINDOW_MINUTES):
             return slot
     return None
