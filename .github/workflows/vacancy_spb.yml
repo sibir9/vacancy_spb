@@ -20,8 +20,6 @@ jobs:
       MAX_BOT_TOKEN: ${{ secrets.MAX_BOT_TOKEN }}
       MAX_CHAT_ID: ${{ secrets.MAX_CHAT_ID }}
       TZ: Europe/Moscow
-      REQUESTS_CA_BUNDLE: /tmp/russian_ca_bundle.pem
-      SSL_CERT_FILE: /tmp/russian_ca_bundle.pem
 
     steps:
       - name: Checkout repository
@@ -48,6 +46,9 @@ jobs:
 
       - name: Run agent
         run: python agent.py
+        env:
+          REQUESTS_CA_BUNDLE: /tmp/russian_ca_bundle.pem
+          SSL_CERT_FILE: /tmp/russian_ca_bundle.pem
 
       - name: Save deduplication state
         run: |
