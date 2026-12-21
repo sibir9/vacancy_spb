@@ -39,7 +39,7 @@ MAX_QUEUE = 500
 
 SLOTS = (
     (7, 0), (9, 0), (11, 0), (13, 0), (15, 0),
-    (17, 0), (18, 0), (19, 35), (20, 0), (21, 0),
+    (17, 0), (18, 0), (19, 0), (20, 0), (21, 0),
 )
 SLOT_WINDOW_MINUTES = 15
 
@@ -59,7 +59,7 @@ STOP_WORDS = [
 ]
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/8.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/10.0"
 
 
 def required_env(name):
@@ -270,7 +270,6 @@ def current_slot(now):
 # ---------- Vibe: LLM-рерайт + картинка ----------
 
 def vibe_rewrite_vacancy(vibe_url, vibe_token, model, text, max_tokens=512):
-    """Просит LLM вернуть JSON: rewritten_text + image_prompt. Запрещает выдумывать."""
     prompt = (
         "Ты — редактор вакансий. Ниже текст объявления о работе.\n"
         "ЗАДАЧА: переписать текст, оставив ТОЛЬКО ту информацию, которая "
@@ -336,7 +335,9 @@ def vibe_rewrite_vacancy(vibe_url, vibe_token, model, text, max_tokens=512):
     if not m:
         raise RuntimeError("LLM не вернула JSON: " + raw[:500])
     parsed = json.loads(m.group(0))
-    return parsed.get("rewritten_text", text).strip(), parsed.get("image_prompt", "").strip()
+    rewritten = parsed.get("rewritten_text", "").strip()
+    image_prompt = parsed.get("image_prompt", "").strip()
+    return rewritten, image_prompt
 
 
 def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_timeout=300):
@@ -444,6 +445,74 @@ def send_to_max(token, chat_id, text, image_url=None):
     return True
 
 
+# ---------- Основной цикл ----------
+
+def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_token, chat_id):
+    """
+    Перебирает очередь, пока не найдёт вакансию с рерайтом >= 50 символов.
+    Возвращает (processed, sent_item, remaining_queue).
+    processed — сколько вакансий просмотрено/удалено из очереди.
+    """
+    processed = 0
+    while queue:
+        item = queue.pop(0)
+        processed += 1
+        print(f"Проверяем вакансию {item['key']} (осталось в очереди: {len(queue)})")
+
+        rewritten = item["text"]
+        image_prompt = ""
+        try:
+            rewritten, image_prompt = vibe_rewrite_vacancy(
+                vibe_url, vibe_token, text_model, item["text"]
+            )
+            print(f"[LLM] рерайт готов ({len(rewritten)} символов)")
+            print(f"[LLM] image_prompt: {image_prompt[:200]}")
+        except Exception as exc:
+            print(f"WARN: LLM не сработала ({exc}), пропускаем вакансию", file=sys.stderr)
+            continue
+
+        rewritten = rewritten.strip()
+        if len(rewritten) < 50:
+            print(f"WARN: рерайт слишком короткий ({len(rewritten)} символов), пропускаем", file=sys.stderr)
+            continue
+
+        # Телефон гарантированно в тексте
+        phone = item["phone"]
+        digits_in_rewritten = re.sub(r"\D", "", rewritten)
+        if phone not in digits_in_rewritten:
+            print(f"WARN: телефон {phone} не найден в рерайте, добавляем принудительно", file=sys.stderr)
+            rewritten = rewritten.rstrip() + f"\n\nТелефон: +7{phone}"
+
+        text = rewritten.strip()
+        if len(text) > 4000:
+            text = text[:3999] + "…"
+
+        # Картинка
+        image_url = None
+        if image_prompt:
+            try:
+                image_url = vibe_generate_image(
+                    vibe_url, vibe_token, image_model, image_prompt,
+                    params={"aspect_ratio": "16:9"},
+                )
+                print(f"[IMAGE] {image_url}")
+            except Exception as exc:
+                print(f"WARN: картинка не сгенерирована ({exc})", file=sys.stderr)
+
+        # Отправка в MAX
+        try:
+            send_to_max(max_token, chat_id, text, image_url=image_url)
+            print(f"Отправлено: {item['key']} (тел. {item['phone']})")
+            return processed, item, queue
+        except Exception as exc:
+            print(f"WARN: не удалось отправить {item['key']}: {exc}", file=sys.stderr)
+            # возвращаем в начало очереди, чтобы попробовать снова
+            queue.insert(0, item)
+            return processed, None, queue
+
+    return processed, None, queue
+
+
 def main():
     vk_token = required_env("VK_READ_TOKEN")
     max_token = required_env("MAX_BOT_TOKEN")
@@ -499,66 +568,24 @@ def main():
         save_state(state)
         return
 
-    item = queue.pop(0)
+    processed, sent_item, queue = process_queue(
+        queue, vibe_url, vibe_token, text_model, image_model,
+        max_token, chat_id,
+    )
 
-    # 1) LLM-рерайт + промпт для картинки
-    rewritten = item["text"]
-    image_prompt = ""
-    try:
-        rewritten, image_prompt = vibe_rewrite_vacancy(
-            vibe_url, vibe_token, text_model, item["text"]
-        )
-        print(f"[LLM] рерайт готов ({len(rewritten)} символов)")
-        print(f"[LLM] image_prompt: {image_prompt[:200]}")
-    except Exception as exc:
-        print(f"WARN: LLM не сработала ({exc}), отправляем как есть", file=sys.stderr)
-
-    # Проверяем, что телефон из исходника остался в тексте
-    phone = item["phone"]
-    digits_in_rewritten = re.sub(r"\D", "", rewritten)
-    if phone not in digits_in_rewritten:
-        print(
-            f"WARN: телефон {phone} не найден в рерайте, добавляем принудительно",
-            file=sys.stderr,
-        )
-        rewritten = rewritten.rstrip() + f"\n\nТелефон: +7{phone}"
-
-    text = rewritten.strip()
-    if len(text) > 4000:
-        text = text[:3999] + "…"
-
-    # 2) Генерация картинки (если есть промпт)
-    image_url = None
-    if image_prompt:
-        try:
-            image_url = vibe_generate_image(
-                vibe_url, vibe_token, image_model, image_prompt,
-                params={"aspect_ratio": "16:9"},
-            )
-            print(f"[IMAGE] {image_url}")
-        except Exception as exc:
-            print(f"WARN: картинка не сгенерирована ({exc})", file=sys.stderr)
-
-    # 3) Отправка в MAX
-    try:
-        send_to_max(max_token, chat_id, text, image_url=image_url)
-        print(f"Отправлено: {item['key']} (тел. {item['phone']})")
-        state["seen"] = (state["seen"] + [item["key"]])[-5000:]
+    if sent_item:
+        state["seen"] = (state["seen"] + [sent_item["key"]])[-5000:]
         state["seen_phones"] = (
-            state.get("seen_phones", []) + [item["phone"]]
+            state.get("seen_phones", []) + [sent_item["phone"]]
         )[-5000:]
-    except Exception as exc:
-        print(
-            f"WARN: не удалось отправить {item['key']}: {exc}",
-            file=sys.stderr,
-        )
-        queue.insert(0, item)
+    else:
+        print("Не удалось отправить ни одну вакансию из очереди.")
 
     state["queue"] = queue
     state["last_slot"] = slot_key(slot)
     save_state(state)
 
-    print(f"В очереди осталось: {len(queue)}")
+    print(f"Просмотрено вакансий: {processed}, в очереди осталось: {len(queue)}")
 
 
 if __name__ == "__main__":
