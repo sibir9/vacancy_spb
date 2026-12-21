@@ -37,7 +37,10 @@ SOURCES = [
 MAX_AGE_HOURS = 48
 MAX_QUEUE = 500
 
-SLOTS = (7, 9, 11, 13, 15, 17, 18, 19, 20, 21)
+SLOTS = (
+    (7, 0), (9, 0), (11, 0), (13, 0), (15, 0),
+    (17, 0), (18, 0), (19, 0), (19, 30), (20, 0), (21, 0),
+)
 SLOT_WINDOW_MINUTES = 15
 
 PHONE_RE = re.compile(
