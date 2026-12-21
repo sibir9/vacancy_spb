@@ -36,6 +36,10 @@ SOURCES = [
 MAX_AGE_HOURS = 48
 MAX_QUEUE = 500
 
+# Слоты публикации: часы, в которые отправляется одна вакансия.
+SLOTS = (7, 9, 11, 13, 15, 17, 18, 19, 20, 21)
+SLOT_WINDOW_MINUTES = 15
+
 PHONE_RE = re.compile(
     r"(?:\+7|8|7)[\s\-\(\)]*\d{3}[\s\-\(\)]*\d{3}[\s\-\(\)]*\d{2}[\s\-\(\)]*\d{2}"
 )
@@ -52,7 +56,7 @@ STOP_WORDS = [
 ]
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/4.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/5.0"
 
 
 def required_env(name):
@@ -65,12 +69,13 @@ def required_env(name):
 def load_state():
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not STATE_PATH.exists():
-        return {"seen": [], "seen_phones": [], "queue": []}
+        return {"seen": [], "seen_phones": [], "queue": [], "last_slot": None}
     data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
     if not isinstance(data.get("seen"), list):
         raise RuntimeError("Некорректный формат data/seen.json")
     data.setdefault("seen_phones", [])
     data.setdefault("queue", [])
+    data.setdefault("last_slot", None)
     return data
 
 
@@ -109,7 +114,7 @@ def get_wall_posts(domain, token):
 def clean_text(text):
     text = re.sub(r"(?:https?://|vk\.ru/)\S+", "", text)
     text = re.sub(r"\[([^|\]]+)\|([^\]]+)\]", r"\2", text)
-    text = re.sub(r"#\w+", "", text)  # убираем хештеги
+    text = re.sub(r"#\w+", "", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -134,7 +139,6 @@ def has_stop_word(text):
 
 
 def format_paragraphs(text):
-    """Разбивает текст на абзацы по 2 предложения."""
     sentences = re.split(r"(?<=[.!?])\s+", text)
     if len(sentences) <= 2:
         return text
@@ -142,6 +146,19 @@ def format_paragraphs(text):
     for i in range(0, len(sentences), 2):
         paragraphs.append(" ".join(sentences[i:i + 2]))
     return "\n\n".join(paragraphs)
+
+
+def slot_key(dt):
+    return f"{dt:%Y-%m-%d}_{dt.hour:02d}:00"
+
+
+def current_slot(now):
+    """Возвращает datetime слота, если now внутри окна ±15 минут от него, иначе None."""
+    for hour in SLOTS:
+        slot = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        if slot <= now <= slot + timedelta(minutes=SLOT_WINDOW_MINUTES):
+            return slot
+    return None
 
 
 def collect_posts(token, known_keys, known_phones):
@@ -232,7 +249,17 @@ def main():
     max_token = required_env("MAX_BOT_TOKEN")
     chat_id = required_env("MAX_CHAT_ID")
 
+    now = datetime.now(MOSCOW)
+    slot = current_slot(now)
+    if not slot:
+        print(f"Не слот публикации ({now:%H:%M}). Выходим.")
+        return
+
     state = load_state()
+    if state.get("last_slot") == slot_key(slot):
+        print(f"Слот {slot_key(slot)} уже отработан. Выходим.")
+        return
+
     known_keys = set(state["seen"])
     known_phones = set(state.get("seen_phones", []))
     queue = state.get("queue", [])
@@ -264,6 +291,7 @@ def main():
     if not queue:
         print("Очередь пуста, отправлять нечего.")
         state["queue"] = []
+        state["last_slot"] = slot_key(slot)
         save_state(state)
         return
 
@@ -287,6 +315,7 @@ def main():
         queue.insert(0, item)
 
     state["queue"] = queue
+    state["last_slot"] = slot_key(slot)
     save_state(state)
 
     print(f"В очереди осталось: {len(queue)}")
