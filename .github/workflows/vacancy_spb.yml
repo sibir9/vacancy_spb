@@ -33,31 +33,27 @@ jobs:
       - name: Install dependency
         run: python -m pip install --disable-pip-version-check requests
 
-      - name: Install Russian Trusted CA certificates
+      - name: Add Russian Trusted CA to certifi
         run: |
-          curl -fsSL -A "Mozilla/5.0" "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt" -o /tmp/root.crt
-          curl -fsSL -A "Mozilla/5.0" "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt" -o /tmp/sub.crt
-
-          if ! grep -q "BEGIN CERTIFICATE" /tmp/root.crt; then
-            echo "ERROR: root.crt не PEM"
-            head -c 200 /tmp/root.crt
-            exit 1
-          fi
-
-          if ! grep -q "BEGIN CERTIFICATE" /tmp/sub.crt; then
-            echo "ERROR: sub.crt не PEM"
-            head -c 200 /tmp/sub.crt
-            exit 1
-          fi
-
-          cat /tmp/root.crt /tmp/sub.crt > /tmp/russian_ca_bundle.pem
-          openssl x509 -in /tmp/russian_ca_bundle.pem -noout -subject
+          python -c "
+          import certifi, urllib.request, ssl
+          ctx = ssl.create_default_context()
+          urls = [
+              'https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt',
+              'https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt',
+          ]
+          for url in urls:
+              req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+              data = urllib.request.urlopen(req, context=ctx).read()
+              if b'BEGIN CERTIFICATE' not in data:
+                  raise RuntimeError(f'Не PEM: {url}')
+              with open(certifi.where(), 'ab') as f:
+                  f.write(b'\n' + data)
+          print('Сертификаты Минцифры добавлены в certifi')
+          "
 
       - name: Run agent
         run: python agent.py
-        env:
-          REQUESTS_CA_BUNDLE: /tmp/russian_ca_bundle.pem
-          SSL_CERT_FILE: /tmp/russian_ca_bundle.pem
 
       - name: Save deduplication state
         run: |
