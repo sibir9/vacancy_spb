@@ -34,7 +34,7 @@ SOURCES = [
 ]
 
 MAX_AGE_HOURS = 48
-MAX_QUEUE = 500  # максимальный размер очереди
+MAX_QUEUE = 500
 
 PHONE_RE = re.compile(
     r"(?:\+7|8|7)[\s\-\(\)]*\d{3}[\s\-\(\)]*\d{3}[\s\-\(\)]*\d{2}[\s\-\(\)]*\d{2}"
@@ -52,7 +52,7 @@ STOP_WORDS = [
 ]
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/2.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/3.0"
 
 
 def required_env(name):
@@ -77,21 +77,32 @@ def load_state():
 def save_state(state):
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     temp_path = STATE_PATH.with_suffix(".tmp")
-    temp_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temp_path.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     temp_path.replace(STATE_PATH)
 
 
 def get_wall_posts(domain, token):
     response = session.post(
         VK_API,
-        data={"domain": domain, "count": 20, "v": VK_VERSION, "access_token": token},
+        data={
+            "domain": domain,
+            "count": 20,
+            "v": VK_VERSION,
+            "access_token": token,
+        },
         timeout=25,
     )
     response.raise_for_status()
     payload = response.json()
     if "error" in payload:
         error = payload["error"]
-        raise RuntimeError(f"VK {domain}: ошибка {error.get('error_code')}: {error.get('error_msg')}")
+        raise RuntimeError(
+            f"VK {domain}: ошибка {error.get('error_code')}: "
+            f"{error.get('error_msg')}"
+        )
     return payload.get("response", {}).get("items", [])
 
 
@@ -136,7 +147,10 @@ def collect_posts(token, known_keys, known_phones):
                 if not post_id or key in known_keys:
                     continue
 
-                created = datetime.fromtimestamp(int(item.get("date", 0)), tz=MOSCOW)
+                created = datetime.fromtimestamp(
+                    int(item.get("date", 0)),
+                    tz=MOSCOW,
+                )
                 if created < cutoff:
                     continue
 
@@ -172,13 +186,15 @@ def collect_posts(token, known_keys, known_phones):
 
 
 def send_to_max(token, chat_id, text):
+    """chat_id — в URL (query), text — в теле JSON."""
+    url = f"{MAX_API}?chat_id={chat_id}"
     resp = session.post(
-        MAX_API,
+        url,
         headers={
             "Authorization": token,
             "Content-Type": "application/json",
         },
-        json={"chat_id": chat_id, "text": text},
+        json={"text": text},
         timeout=30,
     )
     if resp.status_code == 429:
@@ -187,11 +203,16 @@ def send_to_max(token, chat_id, text):
         return send_to_max(token, chat_id, text)
 
     if resp.status_code >= 400:
-        print(f"[MAX] status={resp.status_code}, body={resp.text[:500]}", file=sys.stderr)
+        print(
+            f"[MAX] status={resp.status_code}, body={resp.text[:500]}",
+            file=sys.stderr,
+        )
     resp.raise_for_status()
     data = resp.json()
     if data.get("success") is False:
-        raise RuntimeError(f"MAX error: {data.get('code')} — {data.get('message')}")
+        raise RuntimeError(
+            f"MAX error: {data.get('code')} — {data.get('message')}"
+        )
     return True
 
 
@@ -205,18 +226,26 @@ def main():
     known_phones = set(state.get("seen_phones", []))
     queue = state.get("queue", [])
 
-    # 1) Сбор новых вакансий и добавление в очередь
+    existing_queue_keys = {item.get("key") for item in queue}
+
+    # 1) Сбор новых вакансий и добавление в очередь (без дублей)
     posts, errors = collect_posts(vk_token, known_keys, known_phones)
     if posts:
         print(f"Новых вакансий найдено: {len(posts)}")
+        added = 0
         for post in posts:
+            if post["key"] in existing_queue_keys:
+                continue
             queue.append({
                 "key": post["key"],
                 "text": post["text"],
                 "url": post["url"],
                 "phone": post["phone"],
             })
+            existing_queue_keys.add(post["key"])
+            added += 1
         queue = queue[-MAX_QUEUE:]
+        print(f"Добавлено в очередь: {added}")
     else:
         print("Новых вакансий нет.")
         if errors:
@@ -238,10 +267,14 @@ def main():
         send_to_max(max_token, chat_id, text)
         print(f"Отправлено: {item['key']} (тел. {item['phone']})")
         state["seen"] = (state["seen"] + [item["key"]])[-5000:]
-        state["seen_phones"] = (state.get("seen_phones", []) + [item["phone"]])[-5000:]
+        state["seen_phones"] = (
+            state.get("seen_phones", []) + [item["phone"]]
+        )[-5000:]
     except Exception as exc:
-        print(f"WARN: не удалось отправить {item['key']}: {exc}", file=sys.stderr)
-        # возвращаем в начало очереди, чтобы попробовать снова
+        print(
+            f"WARN: не удалось отправить {item['key']}: {exc}",
+            file=sys.stderr,
+        )
         queue.insert(0, item)
 
     state["queue"] = queue
