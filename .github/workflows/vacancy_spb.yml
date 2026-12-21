@@ -36,20 +36,28 @@ jobs:
       - name: Add Russian Trusted CA to certifi
         run: |
           python -c "
-          import certifi, urllib.request, ssl
+          import certifi, urllib.request, ssl, time
           ctx = ssl.create_default_context()
           urls = [
               'https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt',
               'https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt',
           ]
           for url in urls:
-              req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-              data = urllib.request.urlopen(req, context=ctx).read()
-              if b'BEGIN CERTIFICATE' not in data:
-                  raise RuntimeError(f'Не PEM: {url}')
-              with open(certifi.where(), 'ab') as f:
-                  f.write(b'\n' + data)
-          print('Сертификаты Минцифры добавлены в certifi')
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+                      data = urllib.request.urlopen(req, context=ctx, timeout=30).read()
+                      if b'BEGIN CERTIFICATE' not in data:
+                          raise RuntimeError(f'Не PEM: {url}')
+                      with open(certifi.where(), 'ab') as f:
+                          f.write(b'\n' + data)
+                      print(f'OK: {url}')
+                      break
+                  except Exception as e:
+                      print(f'Попытка {attempt+1} не удалась: {e}')
+                      if attempt == 2:
+                          raise
+                      time.sleep(5)
           "
 
       - name: Run agent
