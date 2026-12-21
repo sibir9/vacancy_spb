@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -36,7 +37,6 @@ SOURCES = [
 MAX_AGE_HOURS = 48
 MAX_QUEUE = 500
 
-# Слоты публикации: часы, в которые отправляется одна вакансия.
 SLOTS = (7, 9, 11, 13, 15, 17, 18, 19, 20, 21)
 SLOT_WINDOW_MINUTES = 15
 
@@ -56,7 +56,7 @@ STOP_WORDS = [
 ]
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/5.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/7.0"
 
 
 def required_env(name):
@@ -65,6 +65,63 @@ def required_env(name):
         raise RuntimeError(f"Не задана переменная окружения {name}")
     return value
 
+
+# ---------- MCP (Vibe) ----------
+
+def _parse_mcp_response(resp):
+    text = resp.text
+    if text.lstrip().startswith("{"):
+        return resp.json()
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("data:"):
+            payload = line[5:].strip()
+            if payload and payload != "[DONE]":
+                try:
+                    return json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+    raise RuntimeError(f"Не удалось распарсить MCP-ответ: {text[:500]}")
+
+
+def mcp_post(url, token, payload, timeout=60):
+    resp = session.post(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+        json=payload,
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return _parse_mcp_response(resp)
+
+
+def mcp_call(url, token, tool_name, arguments, timeout=120):
+    data = mcp_post(url, token, {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": arguments},
+    }, timeout=timeout)
+    if "error" in data:
+        raise RuntimeError(f"MCP error ({tool_name}): {data['error']}")
+    return data.get("result", {})
+
+
+def mcp_text(result):
+    if isinstance(result, dict):
+        content = result.get("content")
+        if isinstance(content, list) and content:
+            return content[0].get("text", "")
+        if "structuredContent" in result:
+            return json.dumps(result["structuredContent"], ensure_ascii=False)
+    return json.dumps(result, ensure_ascii=False)
+
+
+# ---------- Состояние ----------
 
 def load_state():
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -88,6 +145,8 @@ def save_state(state):
     )
     temp_path.replace(STATE_PATH)
 
+
+# ---------- VK ----------
 
 def get_wall_posts(domain, token):
     response = session.post(
@@ -136,29 +195,6 @@ def has_stop_word(text):
         if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", lowered):
             return True
     return False
-
-
-def format_paragraphs(text):
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    if len(sentences) <= 2:
-        return text
-    paragraphs = []
-    for i in range(0, len(sentences), 2):
-        paragraphs.append(" ".join(sentences[i:i + 2]))
-    return "\n\n".join(paragraphs)
-
-
-def slot_key(dt):
-    return f"{dt:%Y-%m-%d}_{dt.hour:02d}:00"
-
-
-def current_slot(now):
-    """Возвращает datetime слота, если now внутри окна ±15 минут от него, иначе None."""
-    for hour in SLOTS:
-        slot = now.replace(hour=hour, minute=0, second=0, microsecond=0)
-        if slot <= now <= slot + timedelta(minutes=SLOT_WINDOW_MINUTES):
-            return slot
-    return None
 
 
 def collect_posts(token, known_keys, known_phones):
@@ -214,21 +250,177 @@ def collect_posts(token, known_keys, known_phones):
     return collected, errors
 
 
-def send_to_max(token, chat_id, text):
+# ---------- Время ----------
+
+def slot_key(dt):
+    return f"{dt:%Y-%m-%d}_{dt.hour:02d}:00"
+
+
+def current_slot(now):
+    for hour in SLOTS:
+        slot = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        if slot <= now <= slot + timedelta(minutes=SLOT_WINDOW_MINUTES):
+            return slot
+    return None
+
+
+# ---------- Vibe: LLM-рерайт + картинка ----------
+
+def vibe_rewrite_vacancy(vibe_url, vibe_token, model, text, max_tokens=1024):
+    """Просит LLM вернуть JSON: rewritten_text + image_prompt."""
+    prompt = (
+        "Ты — редактор вакансий. Ниже текст объявления о работе.\n"
+        "1) Оставь только полезную информацию:\n"
+        "- название вакансии (должность);\n"
+        "- обязанности (если указаны);\n"
+        "- зарплата (если указана);\n"
+        "- условия и требования (если указаны);\n"
+        "- адрес места работы (если указан);\n"
+        "- график (если указан);\n"
+        "- телефон для связи.\n"
+        "Убери лишнее: ссылки, призывы подписаться, «скажите работодателю, "
+        "что нашли здесь», «ещё больше вакансий там-то», эмодзи, хештеги, "
+        "рекламные вставки, повторы.\n"
+        "Разбей текст на абзацы по смыслу.\n"
+        "2) Придумай короткий промпт на английском для фотореалистичной "
+        "иллюстрации к этой вакансии. На картинке должен быть человек той "
+        "профессии, о которой вакансия (водитель → за рулём, повар → на кухне, "
+        "курьер → с сумкой, учитель → у доски и т.д.). Стиль: photorealistic, "
+        "natural lighting, professional look, high detail. Обязательно добавь: "
+        "'No text, no letters, no numbers, no logos, no watermarks, no signs.'\n"
+        "Верни строго JSON без markdown: "
+        '{"rewritten_text": "<текст с абзацами через \\n\\n>", "image_prompt": "<prompt>"}'
+    )
+
+    args = {
+        "type": "text",
+        "model": model,
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "idempotency_key": str(uuid.uuid4()),
+    }
+
+    est = mcp_call(vibe_url, vibe_token, "estimate_generation", {
+        "type": "text", "model": model, "prompt": prompt,
+    }, timeout=60)
+    print(f"[VIBE estimate] {mcp_text(est)[:300]}")
+
+    gen = mcp_call(vibe_url, vibe_token, "generate_content", args, timeout=120)
+    gen_text = mcp_text(gen)
+    print(f"[VIBE generate] {gen_text[:300]}")
+
+    raw = gen_text
+    try:
+        data = json.loads(gen_text)
+        for key in ("text", "content", "result", "output"):
+            if isinstance(data.get(key), str):
+                raw = data[key]
+                break
+        if isinstance(data.get("data"), dict):
+            for key in ("text", "content", "result", "output"):
+                if isinstance(data["data"].get(key), str):
+                    raw = data["data"][key]
+                    break
+    except json.JSONDecodeError:
+        pass
+
+    m = re.search(r"\{.*\}", raw, flags=re.S)
+    if not m:
+        raise RuntimeError("LLM не вернула JSON: " + raw[:500])
+    parsed = json.loads(m.group(0))
+    return parsed.get("rewritten_text", text).strip(), parsed.get("image_prompt", "").strip()
+
+
+def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_timeout=300):
+    args = {
+        "type": "image",
+        "model": model,
+        "prompt": prompt,
+        "idempotency_key": str(uuid.uuid4()),
+    }
+    if params:
+        args["params"] = params
+
+    est = mcp_call(vibe_url, vibe_token, "estimate_generation", {
+        "type": "image", "model": model, "prompt": prompt, "params": params or {},
+    }, timeout=60)
+    print(f"[VIBE estimate image] {mcp_text(est)[:300]}")
+
+    for attempt in range(2):
+        try:
+            gen = mcp_call(vibe_url, vibe_token, "generate_content", args, timeout=90)
+            break
+        except requests.exceptions.ReadTimeout:
+            print(f"[VIBE generate image] timeout, попытка {attempt + 1}/2")
+            if attempt == 1:
+                raise
+            time.sleep(10)
+
+    gen_text = mcp_text(gen)
+    print(f"[VIBE generate image] {gen_text[:300]}")
+
+    gen_id = None
+    m = re.search(r'"generation_id"\s*:\s*(\d+)', gen_text)
+    if m:
+        gen_id = int(m.group(1))
+    if not gen_id:
+        m = re.search(r'"id"\s*:\s*(\d+)', gen_text)
+        if m:
+            gen_id = int(m.group(1))
+    if not gen_id:
+        raise RuntimeError(f"Не удалось найти generation_id: {gen_text[:500]}")
+
+    deadline = time.time() + poll_timeout
+    while time.time() < deadline:
+        try:
+            status = mcp_call(vibe_url, vibe_token, "get_generation_status", {"id": gen_id}, timeout=90)
+        except requests.exceptions.ReadTimeout:
+            print(f"[VIBE status {gen_id}] timeout, повтор через 12 сек")
+            time.sleep(12)
+            continue
+        except Exception as exc:
+            print(f"[VIBE status {gen_id}] ошибка: {exc}", file=sys.stderr)
+            time.sleep(12)
+            continue
+
+        status_text = mcp_text(status)
+        print(f"[VIBE status {gen_id}] {status_text[:300]}")
+        if '"status"' in status_text and '"processing"' not in status_text and '"queued"' not in status_text:
+            m_url = re.search(r'"display_url"\s*:\s*"([^"]+)"', status_text)
+            if not m_url:
+                raise RuntimeError("Нет display_url: " + status_text[:500])
+            return m_url.group(1)
+        time.sleep(12)
+    raise RuntimeError(f"Генерация {gen_id} не завершилась за {poll_timeout} сек")
+
+
+# ---------- MAX ----------
+
+def send_to_max(token, chat_id, text, image_url=None):
     url = f"{MAX_API}?chat_id={chat_id}"
+    body = {"text": text}
+
+    if image_url:
+        body["attachments"] = [
+            {
+                "type": "image",
+                "payload": {"url": image_url},
+            }
+        ]
+
     resp = session.post(
         url,
         headers={
             "Authorization": token,
             "Content-Type": "application/json",
         },
-        json={"text": text},
+        json=body,
         timeout=30,
     )
     if resp.status_code == 429:
         print("WARN: MAX rate limit, ждём 2 сек", file=sys.stderr)
         time.sleep(2)
-        return send_to_max(token, chat_id, text)
+        return send_to_max(token, chat_id, text, image_url=image_url)
 
     if resp.status_code >= 400:
         print(
@@ -248,6 +440,11 @@ def main():
     vk_token = required_env("VK_READ_TOKEN")
     max_token = required_env("MAX_BOT_TOKEN")
     chat_id = required_env("MAX_CHAT_ID")
+    vibe_url = required_env("SPA_BASE_URL")
+    vibe_token = required_env("SPA_ACCESS_TOKEN")
+
+    text_model = os.environ.get("VIBE_TEXT_MODEL", "39e/aliceai-llm").strip()
+    image_model = os.environ.get("VIBE_IMAGE_MODEL", "gpt-image-2.5-flare").strip()
 
     now = datetime.now(MOSCOW)
     slot = current_slot(now)
@@ -263,7 +460,6 @@ def main():
     known_keys = set(state["seen"])
     known_phones = set(state.get("seen_phones", []))
     queue = state.get("queue", [])
-
     existing_queue_keys = {item.get("key") for item in queue}
 
     posts, errors = collect_posts(vk_token, known_keys, known_phones)
@@ -296,12 +492,38 @@ def main():
         return
 
     item = queue.pop(0)
-    text = format_paragraphs(item["text"])
+
+    # 1) LLM-рерайт + промпт для картинки
+    rewritten = item["text"]
+    image_prompt = ""
+    try:
+        rewritten, image_prompt = vibe_rewrite_vacancy(
+            vibe_url, vibe_token, text_model, item["text"]
+        )
+        print(f"[LLM] рерайт готов ({len(rewritten)} символов)")
+        print(f"[LLM] image_prompt: {image_prompt[:200]}")
+    except Exception as exc:
+        print(f"WARN: LLM не сработала ({exc}), отправляем как есть", file=sys.stderr)
+
+    text = rewritten.strip()
     if len(text) > 4000:
         text = text[:3999] + "…"
 
+    # 2) Генерация картинки (если есть промпт)
+    image_url = None
+    if image_prompt:
+        try:
+            image_url = vibe_generate_image(
+                vibe_url, vibe_token, image_model, image_prompt,
+                params={"aspect_ratio": "16:9"},
+            )
+            print(f"[IMAGE] {image_url}")
+        except Exception as exc:
+            print(f"WARN: картинка не сгенерирована ({exc})", file=sys.stderr)
+
+    # 3) Отправка в MAX
     try:
-        send_to_max(max_token, chat_id, text)
+        send_to_max(max_token, chat_id, text, image_url=image_url)
         print(f"Отправлено: {item['key']} (тел. {item['phone']})")
         state["seen"] = (state["seen"] + [item["key"]])[-5000:]
         state["seen_phones"] = (
