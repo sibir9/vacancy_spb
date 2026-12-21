@@ -19,6 +19,10 @@ jobs:
       VK_READ_TOKEN: ${{ secrets.VK_READ_TOKEN }}
       MAX_BOT_TOKEN: ${{ secrets.MAX_BOT_TOKEN }}
       MAX_CHAT_ID: ${{ secrets.MAX_CHAT_ID }}
+      SPA_BASE_URL: ${{ secrets.SPA_BASE_URL }}
+      SPA_ACCESS_TOKEN: ${{ secrets.SPA_ACCESS_TOKEN }}
+      VIBE_TEXT_MODEL: '39e/aliceai-llm'
+      VIBE_IMAGE_MODEL: 'gpt-image-2.5-flare'
       TZ: Europe/Moscow
 
     steps:
