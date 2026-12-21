@@ -39,7 +39,7 @@ MAX_QUEUE = 500
 
 SLOTS = (
     (7, 0), (9, 0), (11, 0), (13, 0), (15, 0),
-    (17, 0), (18, 0), (19, 0), (19, 24), (20, 0), (21, 0),
+    (17, 0), (18, 0), (19, 35), (20, 0), (21, 0),
 )
 SLOT_WINDOW_MINUTES = 15
 
@@ -59,7 +59,7 @@ STOP_WORDS = [
 ]
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/7.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/8.0"
 
 
 def required_env(name):
@@ -258,6 +258,7 @@ def collect_posts(token, known_keys, known_phones):
 def slot_key(dt):
     return f"{dt:%Y-%m-%d}_{dt.hour:02d}:{dt.minute:02d}"
 
+
 def current_slot(now):
     for hour, minute in SLOTS:
         slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -268,27 +269,32 @@ def current_slot(now):
 
 # ---------- Vibe: LLM-рерайт + картинка ----------
 
-def vibe_rewrite_vacancy(vibe_url, vibe_token, model, text, max_tokens=1024):
-    """Просит LLM вернуть JSON: rewritten_text + image_prompt."""
+def vibe_rewrite_vacancy(vibe_url, vibe_token, model, text, max_tokens=512):
+    """Просит LLM вернуть JSON: rewritten_text + image_prompt. Запрещает выдумывать."""
     prompt = (
         "Ты — редактор вакансий. Ниже текст объявления о работе.\n"
-        "1) Оставь только полезную информацию:\n"
-        "- название вакансии (должность);\n"
-        "- обязанности (если указаны);\n"
-        "- зарплата (если указана);\n"
-        "- условия и требования (если указаны);\n"
-        "- адрес места работы (если указан);\n"
-        "- график (если указан);\n"
-        "- телефон для связи.\n"
+        "ЗАДАЧА: переписать текст, оставив ТОЛЬКО ту информацию, которая "
+        "буквально есть в исходнике.\n"
+        "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО придумывать, додумывать или подставлять "
+        "что-либо от себя: адреса, зарплаты, требования, графики, телефоны, "
+        "названия компаний. Если какого-то пункта нет в исходном тексте — "
+        "НЕ включай его в ответ вообще (не пиши «не указано», «XXX» и т.п.).\n"
+        "Оставь только то, что реально есть:\n"
+        "- должность;\n"
+        "- обязанности (если есть);\n"
+        "- зарплата (если есть);\n"
+        "- условия и требования (если есть);\n"
+        "- адрес (если есть);\n"
+        "- график (если есть);\n"
+        "- телефон для связи (если есть, скопируй его цифрами из исходника).\n"
         "Убери лишнее: ссылки, призывы подписаться, «скажите работодателю, "
         "что нашли здесь», «ещё больше вакансий там-то», эмодзи, хештеги, "
         "рекламные вставки, повторы.\n"
         "Разбей текст на абзацы по смыслу.\n"
         "2) Придумай короткий промпт на английском для фотореалистичной "
         "иллюстрации к этой вакансии. На картинке должен быть человек той "
-        "профессии, о которой вакансия (водитель → за рулём, повар → на кухне, "
-        "курьер → с сумкой, учитель → у доски и т.д.). Стиль: photorealistic, "
-        "natural lighting, professional look, high detail. Обязательно добавь: "
+        "профессии, о которой вакансия. Стиль: photorealistic, natural lighting, "
+        "professional look, high detail. Обязательно добавь: "
         "'No text, no letters, no numbers, no logos, no watermarks, no signs.'\n"
         "Верни строго JSON без markdown: "
         '{"rewritten_text": "<текст с абзацами через \\n\\n>", "image_prompt": "<prompt>"}'
@@ -506,6 +512,16 @@ def main():
         print(f"[LLM] image_prompt: {image_prompt[:200]}")
     except Exception as exc:
         print(f"WARN: LLM не сработала ({exc}), отправляем как есть", file=sys.stderr)
+
+    # Проверяем, что телефон из исходника остался в тексте
+    phone = item["phone"]
+    digits_in_rewritten = re.sub(r"\D", "", rewritten)
+    if phone not in digits_in_rewritten:
+        print(
+            f"WARN: телефон {phone} не найден в рерайте, добавляем принудительно",
+            file=sys.stderr,
+        )
+        rewritten = rewritten.rstrip() + f"\n\nТелефон: +7{phone}"
 
     text = rewritten.strip()
     if len(text) > 4000:
