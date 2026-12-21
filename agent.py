@@ -34,14 +34,25 @@ SOURCES = [
 ]
 
 MAX_AGE_HOURS = 48
+MAX_QUEUE = 500  # максимальный размер очереди
 
-# Regex для поиска телефона: +7/8/7 и 10 цифр, с разделителями или без
 PHONE_RE = re.compile(
     r"(?:\+7|8|7)[\s\-\(\)]*\d{3}[\s\-\(\)]*\d{3}[\s\-\(\)]*\d{2}[\s\-\(\)]*\d{2}"
 )
 
+STOP_WORDS = [
+    "сво",
+    "спецоперация",
+    "контракт",
+    "мтс",
+    "билайн",
+    "самокат",
+    "курьер",
+    "тбанк",
+]
+
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/1.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/2.0"
 
 
 def required_env(name):
@@ -54,11 +65,12 @@ def required_env(name):
 def load_state():
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not STATE_PATH.exists():
-        return {"seen": [], "seen_phones": []}
+        return {"seen": [], "seen_phones": [], "queue": []}
     data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
     if not isinstance(data.get("seen"), list):
         raise RuntimeError("Некорректный формат data/seen.json")
     data.setdefault("seen_phones", [])
+    data.setdefault("queue", [])
     return data
 
 
@@ -101,6 +113,14 @@ def extract_phone(text):
     return None
 
 
+def has_stop_word(text):
+    lowered = text.lower()
+    for word in STOP_WORDS:
+        if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", lowered):
+            return True
+    return False
+
+
 def collect_posts(token, known_keys, known_phones):
     cutoff = datetime.now(MOSCOW) - timedelta(hours=MAX_AGE_HOURS)
     collected = []
@@ -129,6 +149,9 @@ def collect_posts(token, known_keys, known_phones):
                     continue
 
                 if phone in known_phones:
+                    continue
+
+                if has_stop_word(text):
                     continue
 
                 collected.append({
@@ -178,41 +201,51 @@ def main():
     state = load_state()
     known_keys = set(state["seen"])
     known_phones = set(state.get("seen_phones", []))
+    queue = state.get("queue", [])
 
+    # 1) Сбор новых вакансий и добавление в очередь
     posts, errors = collect_posts(vk_token, known_keys, known_phones)
-
-    if not posts:
-        print("Новых вакансий с телефоном нет.")
+    if posts:
+        print(f"Новых вакансий найдено: {len(posts)}")
+        for post in posts:
+            queue.append({
+                "key": post["key"],
+                "text": post["text"],
+                "url": post["url"],
+                "phone": post["phone"],
+            })
+        queue = queue[-MAX_QUEUE:]
+    else:
+        print("Новых вакансий нет.")
         if errors:
             print(f"Ошибок источников: {len(errors)}")
+
+    # 2) Отправка одной вакансии из очереди
+    if not queue:
+        print("Очередь пуста, отправлять нечего.")
+        state["queue"] = []
+        save_state(state)
         return
 
-    print(f"Найдено вакансий с телефоном: {len(posts)}")
+    item = queue.pop(0)
+    text = f"{item['text']}\n\nИсточник: {item['url']}"
+    if len(text) > 4000:
+        text = text[:3999] + "…"
 
-    sent = 0
-    sent_keys = []
-    sent_phones = []
+    try:
+        send_to_max(max_token, chat_id, text)
+        print(f"Отправлено: {item['key']} (тел. {item['phone']})")
+        state["seen"] = (state["seen"] + [item["key"]])[-5000:]
+        state["seen_phones"] = (state.get("seen_phones", []) + [item["phone"]])[-5000:]
+    except Exception as exc:
+        print(f"WARN: не удалось отправить {item['key']}: {exc}", file=sys.stderr)
+        # возвращаем в начало очереди, чтобы попробовать снова
+        queue.insert(0, item)
 
-    for post in posts:
-        text = f"{post['text']}\n\nИсточник: {post['url']}"
-        if len(text) > 4000:
-            text = text[:3999] + "…"
-
-        try:
-            send_to_max(max_token, chat_id, text)
-            sent += 1
-            sent_keys.append(post["key"])
-            sent_phones.append(post["phone"])
-            print(f"Отправлено: {post['key']} (тел. {post['phone']})")
-            time.sleep(0.6)
-        except Exception as exc:
-            print(f"WARN: не удалось отправить {post['key']}: {exc}", file=sys.stderr)
-
-    state["seen"] = (state["seen"] + sent_keys)[-5000:]
-    state["seen_phones"] = (state.get("seen_phones", []) + sent_phones)[-5000:]
+    state["queue"] = queue
     save_state(state)
 
-    print(f"Итого отправлено: {sent} из {len(posts)}")
+    print(f"В очереди осталось: {len(queue)}")
 
 
 if __name__ == "__main__":
