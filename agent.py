@@ -13,24 +13,15 @@ import requests
 VK_API = "https://api.vk.com/method/wall.get"
 VK_VERSION = "5.199"
 MAX_API = "https://platform-api2.max.ru/messages"
+MAX_UPLOADS = "https://platform-api2.max.ru/uploads"
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 STATE_PATH = Path("data/seen.json")
 
 SOURCES = [
-    "spbrabota",
-    "spb_rabotay",
-    "public44490261",
-    "jobfeedspb",
-    "jobforstudent",
-    "vakansii_podrabotka",
-    "spb.rabota",
-    "rabota4you",
-    "work_in_piter",
-    "ijobspb",
-    "rabota_bez_opyta_spb",
-    "vakansiic",
-    "spbworknews.vacancy",
+    "spbrabota", "spb_rabotay", "public44490261", "jobfeedspb", "jobforstudent",
+    "vakansii_podrabotka", "spb.rabota", "rabota4you", "work_in_piter",
+    "ijobspb", "rabota_bez_opyta_spb", "vakansiic", "spbworknews.vacancy",
     "sankt_peterburg_rabota_vakansii",
 ]
 
@@ -38,8 +29,8 @@ MAX_AGE_HOURS = 48
 MAX_QUEUE = 500
 
 SLOTS = (
-    (8, 0), (9, 0),(10, 0), (11, 0), (12, 0),(13, 0),(14, 0), (15, 0),(16, 0),
-    (17, 0), (18, 0), (19, 00), (20, 0), (21, 0),
+    (8, 0), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (14, 0), (15, 0),
+    (16, 0), (17, 0), (18, 0), (19, 0), (20, 0), (21, 0),
 )
 SLOT_WINDOW_MINUTES = 15
 
@@ -48,33 +39,18 @@ PHONE_RE = re.compile(
 )
 
 STOP_WORDS = [
-    "сво",
-    "спецоперация",
-    "контракт",
-    "мтс",
-    "билайн",
-    "Ozon",
-    "самокат",
-    "курьер",
-    "пвз",
-    "озон",
-    "ozon",
-    "wb",
-    "wildberries",
-    "водитель/курьер",
-    "курьеры",
-    "тбанк",
+    "сво", "спецоперация", "контракт", "мтс", "билайн", "Ozon", "самокат",
+    "курьер", "пвз", "озон", "ozon", "wb", "wildberries", "водитель/курьер",
+    "курьеры", "тбанк",
 ]
 
 PLACEHOLDER_MARKERS = (
-    "<текст",
-    "<следующий",
-    "текст вакансии после обработки",
+    "<текст", "<следующий", "текст вакансии после обработки",
     "следующий абзац с информацией",
 )
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/11.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/12.0"
 
 
 def required_env(name):
@@ -119,9 +95,7 @@ def mcp_post(url, token, payload, timeout=60):
 
 def mcp_call(url, token, tool_name, arguments, timeout=120):
     data = mcp_post(url, token, {
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": {"name": tool_name, "arguments": arguments},
     }, timeout=timeout)
     if "error" in data:
@@ -158,8 +132,7 @@ def save_state(state):
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     temp_path = STATE_PATH.with_suffix(".tmp")
     temp_path.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
     )
     temp_path.replace(STATE_PATH)
 
@@ -169,22 +142,14 @@ def save_state(state):
 def get_wall_posts(domain, token):
     response = session.post(
         VK_API,
-        data={
-            "domain": domain,
-            "count": 20,
-            "v": VK_VERSION,
-            "access_token": token,
-        },
+        data={"domain": domain, "count": 20, "v": VK_VERSION, "access_token": token},
         timeout=25,
     )
     response.raise_for_status()
     payload = response.json()
     if "error" in payload:
         error = payload["error"]
-        raise RuntimeError(
-            f"VK {domain}: ошибка {error.get('error_code')}: "
-            f"{error.get('error_msg')}"
-        )
+        raise RuntimeError(f"VK {domain}: ошибка {error.get('error_code')}: {error.get('error_msg')}")
     return payload.get("response", {}).get("items", [])
 
 
@@ -202,9 +167,7 @@ def extract_phone(text):
     digits = re.sub(r"\D", "", m.group(0))
     if len(digits) == 11 and digits[0] in ("7", "8"):
         digits = digits[1:]
-    if len(digits) == 10:
-        return digits
-    return None
+    return digits if len(digits) == 10 else None
 
 
 def has_stop_word(text):
@@ -219,7 +182,6 @@ def collect_posts(token, known_keys, known_phones):
     cutoff = datetime.now(MOSCOW) - timedelta(hours=MAX_AGE_HOURS)
     collected = []
     errors = []
-
     for domain in SOURCES:
         try:
             items = get_wall_posts(domain, token)
@@ -229,41 +191,23 @@ def collect_posts(token, known_keys, known_phones):
                 key = f"{owner_id}_{post_id}"
                 if not post_id or key in known_keys:
                     continue
-
-                created = datetime.fromtimestamp(
-                    int(item.get("date", 0)),
-                    tz=MOSCOW,
-                )
+                created = datetime.fromtimestamp(int(item.get("date", 0)), tz=MOSCOW)
                 if created < cutoff:
                     continue
-
                 text = clean_text(item.get("text", ""))
                 if len(text) < 50:
                     continue
-
                 phone = extract_phone(text)
-                if not phone:
+                if not phone or phone in known_phones or has_stop_word(text):
                     continue
-
-                if phone in known_phones:
-                    continue
-
-                if has_stop_word(text):
-                    continue
-
                 collected.append({
-                    "key": key,
-                    "source": domain,
-                    "created": created,
-                    "text": text,
-                    "url": f"https://vk.com/wall{owner_id}_{post_id}",
-                    "phone": phone,
+                    "key": key, "source": domain, "created": created, "text": text,
+                    "url": f"https://vk.com/wall{owner_id}_{post_id}", "phone": phone,
                 })
             time.sleep(0.35)
         except Exception as exc:
             errors.append(f"{domain}: {exc}")
             print(f"WARN: {domain}: {exc}", file=sys.stderr)
-
     collected.sort(key=lambda post: post["created"], reverse=True)
     return collected, errors
 
@@ -282,60 +226,42 @@ def current_slot(now):
     return None
 
 
-# ---------- Vibe: LLM-рерайт + картинка ----------
+# ---------- Vibe ----------
 
 def vibe_rewrite_vacancy(vibe_url, vibe_token, model, text, max_tokens=512):
     prompt = (
         "Ты — редактор вакансий. Ниже текст объявления о работе.\n"
-        "ЗАДАЧА: переписать текст, оставив ТОЛЬКО ту информацию, которая "
-        "буквально есть в исходнике.\n"
-        "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО придумывать, додумывать или подставлять "
-        "что-либо от себя: адреса, зарплаты, требования, графики, телефоны, "
-        "названия компаний. Если какого-то пункта нет в исходном тексте — "
-        "НЕ включай его в ответ вообще (не пиши «не указано», «XXX» и т.п.).\n"
-        "Оставь только то, что реально есть:\n"
-        "- должность;\n"
-        "- обязанности (если есть);\n"
-        "- зарплата (если есть);\n"
-        "- условия и требования (если есть);\n"
-        "- адрес (если есть);\n"
-        "- график (если есть);\n"
-        "- телефон для связи (если есть, скопируй его цифрами из исходника).\n"
-        "Убери лишнее: ссылки, призывы подписаться, «скажите работодателю, "
-        "что нашли здесь», «ещё больше вакансий там-то», эмодзи, хештеги, "
-        "рекламные вставки, повторы.\n"
+        "ЗАДАЧА: переписать текст, оставив ТОЛЬКО ту информацию, которая буквально есть в исходнике.\n"
+        "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО придумывать, додумывать или подставлять что-либо от себя: "
+        "адреса, зарплаты, требования, графики, телефоны, названия компаний. "
+        "Если какого-то пункта нет в исходном тексте — НЕ включай его в ответ вообще.\n"
+        "Оставь только то, что реально есть:\n- должность;\n- обязанности (если есть);\n"
+        "- зарплата (если есть);\n- условия и требования (если есть);\n- адрес (если есть);\n"
+        "- график (если есть);\n- телефон для связи (если есть, скопируй его цифрами из исходника).\n"
+        "Убери лишнее: ссылки, призывы подписаться, «скажите работодателю, что нашли здесь», "
+        "«ещё больше вакансий там-то», эмодзи, хештеги, рекламные вставки, повторы.\n"
         "Разбей текст на абзацы по смыслу.\n"
-        "2) Придумай короткий промпт на английском для фотореалистичной "
-        "иллюстрации к этой вакансии. На картинке должен быть человек той "
-        "профессии, о которой вакансия. Стиль: photorealistic, natural lighting, "
-        "professional look, high detail. Обязательно добавь: "
-        "'No text, no letters, no numbers, no logos, no watermarks, no signs.'\n"
-        "ВАЖНО: в полях rewritten_text и image_prompt должны быть РЕАЛЬНЫЕ "
-        "значения из текста вакансии, а не примеры и не заглушки в угловых "
-        "скобках. Не копируй шаблон.\n"
+        "2) Придумай короткий промпт на английском для фотореалистичной иллюстрации к этой вакансии. "
+        "На картинке должен быть человек той профессии, о которой вакансия. "
+        "Стиль: photorealistic, natural lighting, professional look, high detail. "
+        "Обязательно добавь: 'No text, no letters, no numbers, no logos, no watermarks, no signs.'\n"
+        "ВАЖНО: в полях rewritten_text и image_prompt должны быть РЕАЛЬНЫЕ значения, а не заглушки.\n"
         "Верни строго JSON без markdown: "
         '{"rewritten_text": "текст вакансии", "image_prompt": "prompt для картинки"}'
     )
-
     print(f"[DEBUG] длина текста для LLM: {len(text)}", file=sys.stderr)
-
     args = {
-        "type": "text",
-        "model": model,
+        "type": "text", "model": model,
         "prompt": prompt + "\n\nТекст вакансии:\n" + text,
-        "max_tokens": max_tokens,
-        "idempotency_key": str(uuid.uuid4()),
+        "max_tokens": max_tokens, "idempotency_key": str(uuid.uuid4()),
     }
-
     est = mcp_call(vibe_url, vibe_token, "estimate_generation", {
         "type": "text", "model": model, "prompt": args["prompt"],
     }, timeout=60)
     print(f"[VIBE estimate] {mcp_text(est)[:300]}")
-
     gen = mcp_call(vibe_url, vibe_token, "generate_content", args, timeout=120)
     gen_text = mcp_text(gen)
     print(f"[VIBE generate] {gen_text[:300]}")
-
     raw = gen_text
     try:
         data = json.loads(gen_text)
@@ -350,31 +276,24 @@ def vibe_rewrite_vacancy(vibe_url, vibe_token, model, text, max_tokens=512):
                     break
     except json.JSONDecodeError:
         pass
-
     m = re.search(r"\{.*\}", raw, flags=re.S)
     if not m:
         raise RuntimeError("LLM не вернула JSON: " + raw[:500])
     parsed = json.loads(m.group(0))
-    rewritten = parsed.get("rewritten_text", "").strip()
-    image_prompt = parsed.get("image_prompt", "").strip()
-    return rewritten, image_prompt
+    return parsed.get("rewritten_text", "").strip(), parsed.get("image_prompt", "").strip()
 
 
 def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_timeout=300):
     args = {
-        "type": "image",
-        "model": model,
-        "prompt": prompt,
+        "type": "image", "model": model, "prompt": prompt,
         "idempotency_key": str(uuid.uuid4()),
     }
     if params:
         args["params"] = params
-
     est = mcp_call(vibe_url, vibe_token, "estimate_generation", {
         "type": "image", "model": model, "prompt": prompt, "params": params or {},
     }, timeout=60)
     print(f"[VIBE estimate image] {mcp_text(est)[:300]}")
-
     for attempt in range(2):
         try:
             gen = mcp_call(vibe_url, vibe_token, "generate_content", args, timeout=90)
@@ -384,10 +303,8 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
             if attempt == 1:
                 raise
             time.sleep(10)
-
     gen_text = mcp_text(gen)
     print(f"[VIBE generate image] {gen_text[:300]}")
-
     gen_id = None
     m = re.search(r'"generation_id"\s*:\s*(\d+)', gen_text)
     if m:
@@ -398,7 +315,6 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
             gen_id = int(m.group(1))
     if not gen_id:
         raise RuntimeError(f"Не удалось найти generation_id: {gen_text[:500]}")
-
     deadline = time.time() + poll_timeout
     while time.time() < deadline:
         try:
@@ -411,7 +327,6 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
             print(f"[VIBE status {gen_id}] ошибка: {exc}", file=sys.stderr)
             time.sleep(12)
             continue
-
         status_text = mcp_text(status)
         print(f"[VIBE status {gen_id}] {status_text[:300]}")
         if '"status"' in status_text and '"processing"' not in status_text and '"queued"' not in status_text:
@@ -423,49 +338,87 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
     raise RuntimeError(f"Генерация {gen_id} не завершилась за {poll_timeout} сек")
 
 
-# ---------- MAX ----------
+# ---------- MAX: загрузка через /uploads ----------
 
-def send_to_max(token, chat_id, text, image_url=None):
+def upload_image_to_max(token, image_url):
+    """Скачивает картинку по URL и загружает в MAX через /uploads. Возвращает токен вложения."""
+    # 1) Скачиваем картинку от Vibe
+    img_resp = session.get(image_url, timeout=60)
+    img_resp.raise_for_status()
+    img_bytes = img_resp.content
+    print(f"[MAX upload] скачано {len(img_bytes)} байт")
+
+    # 2) Получаем upload_url
+    headers = {"Authorization": token}
+    up_resp = session.post(f"{MAX_UPLOADS}?type=image", headers=headers, timeout=30)
+    up_resp.raise_for_status()
+    up_data = up_resp.json()
+    upload_url = up_data.get("url")
+    if not upload_url:
+        raise RuntimeError(f"MAX upload: нет url в ответе: {up_data}")
+
+    # 3) Загружаем файл (multipart, поле data)
+    files = {"data": ("image.png", img_bytes, "image/png")}
+    load_resp = session.post(upload_url, files=files, timeout=120)
+    load_resp.raise_for_status()
+    load_data = load_resp.json()
+
+    # 4) Извлекаем токен (или весь payload)
+    token_value = load_data.get("token")
+    if not token_value:
+        # Иногда токен лежит глубже
+        for key in ("photos", "image", "data"):
+            nested = load_data.get(key)
+            if isinstance(nested, dict):
+                for v in nested.values():
+                    if isinstance(v, dict) and v.get("token"):
+                        token_value = v["token"]
+                        break
+            if token_value:
+                break
+    if not token_value:
+        raise RuntimeError(f"MAX upload: нет token в ответе: {load_data}")
+
+    print(f"[MAX upload] получен token: {token_value[:20]}...")
+    return token_value
+
+
+def send_to_max(token, chat_id, text, image_token=None, image_url=None):
+    """Отправляет сообщение. Если image_token — с вложением. Если ошибка — fallback на текст."""
     url = f"{MAX_API}?chat_id={chat_id}"
+    headers = {"Authorization": token, "Content-Type": "application/json"}
+
     body = {"text": text}
-
-    if image_url:
+    if image_token:
         body["attachments"] = [
-            {
-                "type": "image",
-                "payload": {"url": image_url},
-            }
+            {"type": "image", "payload": {"token": image_token}}
         ]
-
-    headers = {
-        "Authorization": token,
-        "Content-Type": "application/json",
-    }
 
     resp = session.post(url, headers=headers, json=body, timeout=30)
 
-    # Если MAX не смог загрузить картинку — пробуем без неё
-    if resp.status_code == 400 and image_url and "Failed to upload image" in resp.text:
-        print("WARN: MAX не загрузил картинку, отправляем только текст", file=sys.stderr)
+    # attachment.not.ready — ждём и повторяем
+    if resp.status_code == 400 and "attachment.not.ready" in resp.text:
+        print("WARN: attachment.not.ready, ждём 5 сек и повторяем", file=sys.stderr)
+        time.sleep(5)
+        resp = session.post(url, headers=headers, json=body, timeout=30)
+
+    # Если с картинкой не вышло — fallback на текст
+    if resp.status_code >= 400 and image_token:
+        print(f"WARN: MAX не принял вложение ({resp.status_code}), отправляем только текст", file=sys.stderr)
         body.pop("attachments", None)
         resp = session.post(url, headers=headers, json=body, timeout=30)
 
     if resp.status_code == 429:
         print("WARN: MAX rate limit, ждём 2 сек", file=sys.stderr)
         time.sleep(2)
-        return send_to_max(token, chat_id, text, image_url=image_url)
+        return send_to_max(token, chat_id, text, image_token=image_token, image_url=image_url)
 
     if resp.status_code >= 400:
-        print(
-            f"[MAX] status={resp.status_code}, body={resp.text[:500]}",
-            file=sys.stderr,
-        )
+        print(f"[MAX] status={resp.status_code}, body={resp.text[:500]}", file=sys.stderr)
     resp.raise_for_status()
     data = resp.json()
     if data.get("success") is False:
-        raise RuntimeError(
-            f"MAX error: {data.get('code')} — {data.get('message')}"
-        )
+        raise RuntimeError(f"MAX error: {data.get('code')} — {data.get('message')}")
     return True
 
 
@@ -476,9 +429,7 @@ def has_placeholder(text):
     for marker in PLACEHOLDER_MARKERS:
         if marker in lowered:
             return True
-    if "<" in text and ">" in text:
-        return True
-    return False
+    return "<" in text and ">" in text
 
 
 def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_token, chat_id):
@@ -488,8 +439,6 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
         processed += 1
         print(f"Проверяем вакансию {item['key']} (осталось в очереди: {len(queue)})")
 
-        rewritten = item["text"]
-        image_prompt = ""
         try:
             rewritten, image_prompt = vibe_rewrite_vacancy(
                 vibe_url, vibe_token, text_model, item["text"]
@@ -497,31 +446,28 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
             print(f"[LLM] рерайт готов ({len(rewritten)} символов)")
             print(f"[LLM] image_prompt: {image_prompt[:200]}")
         except Exception as exc:
-            print(f"WARN: LLM не сработала ({exc}), пропускаем вакансию", file=sys.stderr)
+            print(f"WARN: LLM не сработала ({exc}), пропускаем", file=sys.stderr)
             continue
 
         rewritten = rewritten.strip()
         if len(rewritten) < 50:
-            print(f"WARN: рерайт слишком короткий ({len(rewritten)} символов), пропускаем", file=sys.stderr)
+            print(f"WARN: рерайт слишком короткий ({len(rewritten)}), пропускаем", file=sys.stderr)
             continue
-
         if has_placeholder(rewritten):
-            print("WARN: рерайт содержит плейсхолдеры/заглушки, пропускаем", file=sys.stderr)
+            print("WARN: рерайт содержит плейсхолдеры, пропускаем", file=sys.stderr)
             continue
 
-        # Телефон гарантированно в тексте
         phone = item["phone"]
-        digits_in_rewritten = re.sub(r"\D", "", rewritten)
-        if phone not in digits_in_rewritten:
-            print(f"WARN: телефон {phone} не найден в рерайте, добавляем принудительно", file=sys.stderr)
+        if phone not in re.sub(r"\D", "", rewritten):
+            print(f"WARN: телефон {phone} не найден, добавляем", file=sys.stderr)
             rewritten = rewritten.rstrip() + f"\n\nТелефон: +7{phone}"
 
         text = rewritten.strip()
         if len(text) > 4000:
             text = text[:3999] + "…"
 
-        # Картинка
-        image_url = None
+        # Картинка: генерируем → загружаем в MAX → получаем токен
+        image_token = None
         if image_prompt:
             try:
                 image_url = vibe_generate_image(
@@ -529,12 +475,13 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
                     params={"aspect_ratio": "16:9"},
                 )
                 print(f"[IMAGE] {image_url}")
+                image_token = upload_image_to_max(max_token, image_url)
             except Exception as exc:
-                print(f"WARN: картинка не сгенерирована ({exc})", file=sys.stderr)
+                print(f"WARN: картинка не загружена ({exc}), отправляем без неё", file=sys.stderr)
 
-        # Отправка в MAX
+        # Отправка (с токеном или fallback на текст)
         try:
-            send_to_max(max_token, chat_id, text, image_url=image_url)
+            send_to_max(max_token, chat_id, text, image_token=image_token)
             print(f"Отправлено: {item['key']} (тел. {item['phone']})")
             return processed, item, queue
         except Exception as exc:
@@ -551,7 +498,6 @@ def main():
     chat_id = required_env("MAX_CHAT_ID")
     vibe_url = required_env("SPA_BASE_URL")
     vibe_token = required_env("SPA_ACCESS_TOKEN")
-
     text_model = os.environ.get("VIBE_TEXT_MODEL", "39e/aliceai-llm").strip()
     image_model = os.environ.get("VIBE_IMAGE_MODEL", "gpt-image-2.5-flare").strip()
 
@@ -579,10 +525,8 @@ def main():
             if post["key"] in existing_queue_keys:
                 continue
             queue.append({
-                "key": post["key"],
-                "text": post["text"],
-                "url": post["url"],
-                "phone": post["phone"],
+                "key": post["key"], "text": post["text"],
+                "url": post["url"], "phone": post["phone"],
             })
             existing_queue_keys.add(post["key"])
             added += 1
@@ -601,22 +545,18 @@ def main():
         return
 
     processed, sent_item, queue = process_queue(
-        queue, vibe_url, vibe_token, text_model, image_model,
-        max_token, chat_id,
+        queue, vibe_url, vibe_token, text_model, image_model, max_token, chat_id,
     )
 
     if sent_item:
         state["seen"] = (state["seen"] + [sent_item["key"]])[-5000:]
-        state["seen_phones"] = (
-            state.get("seen_phones", []) + [sent_item["phone"]]
-        )[-5000:]
+        state["seen_phones"] = (state.get("seen_phones", []) + [sent_item["phone"]])[-5000:]
     else:
         print("Не удалось отправить ни одну вакансию из очереди.")
 
     state["queue"] = queue
     state["last_slot"] = slot_key(slot)
     save_state(state)
-
     print(f"Просмотрено вакансий: {processed}, в очереди осталось: {len(queue)}")
 
 
