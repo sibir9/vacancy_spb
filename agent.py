@@ -59,7 +59,7 @@ STOP_WORDS = [
     "озон",
     "ozon",
     "wb",
-    "wiidberries",
+    "wildberries",
     "водитель/курьер",
     "курьеры",
     "тбанк",
