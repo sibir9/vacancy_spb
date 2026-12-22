@@ -437,15 +437,19 @@ def send_to_max(token, chat_id, text, image_url=None):
             }
         ]
 
-    resp = session.post(
-        url,
-        headers={
-            "Authorization": token,
-            "Content-Type": "application/json",
-        },
-        json=body,
-        timeout=30,
-    )
+    headers = {
+        "Authorization": token,
+        "Content-Type": "application/json",
+    }
+
+    resp = session.post(url, headers=headers, json=body, timeout=30)
+
+    # Если MAX не смог загрузить картинку — пробуем без неё
+    if resp.status_code == 400 and image_url and "Failed to upload image" in resp.text:
+        print("WARN: MAX не загрузил картинку, отправляем только текст", file=sys.stderr)
+        body.pop("attachments", None)
+        resp = session.post(url, headers=headers, json=body, timeout=30)
+
     if resp.status_code == 429:
         print("WARN: MAX rate limit, ждём 2 сек", file=sys.stderr)
         time.sleep(2)
