@@ -27,6 +27,7 @@ SOURCES = [
 
 MAX_AGE_HOURS = 48
 MAX_QUEUE = 500
+HISTORY_COUNT = 20  # сколько последних постов канала проверять
 
 SLOTS = (
     (8, 0), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (14, 0), (15, 0),
@@ -50,7 +51,7 @@ PLACEHOLDER_MARKERS = (
 )
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/12.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/13.0"
 
 
 def required_env(name):
@@ -338,17 +339,45 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
     raise RuntimeError(f"Генерация {gen_id} не завершилась за {poll_timeout} сек")
 
 
-# ---------- MAX: загрузка через /uploads ----------
+# ---------- MAX: история и загрузка ----------
+
+def get_recent_channel_phones(max_token, chat_id, count=HISTORY_COUNT):
+    """Возвращает множество нормализованных телефонов из последних count постов канала."""
+    url = f"{MAX_API}?chat_id={chat_id}&count={count}"
+    try:
+        resp = session.get(url, headers={"Authorization": max_token}, timeout=30)
+    except Exception as exc:
+        print(f"WARN: не удалось получить историю канала ({exc})", file=sys.stderr)
+        return set()
+
+    if resp.status_code != 200:
+        print(f"WARN: история канала вернула {resp.status_code}: {resp.text[:200]}", file=sys.stderr)
+        return set()
+
+    data = resp.json()
+    messages = data.get("messages", [])
+    phones = set()
+    for msg in messages:
+        text = ""
+        body = msg.get("body") or {}
+        if isinstance(body, dict):
+            text = body.get("text") or ""
+        # На всякий случай, если структура иная
+        if not text:
+            text = msg.get("text") or ""
+        phone = extract_phone(text)
+        if phone:
+            phones.add(phone)
+    print(f"[MAX history] постов: {len(messages)}, уникальных телефонов: {len(phones)}")
+    return phones
+
 
 def upload_image_to_max(token, image_url):
-    """Скачивает картинку по URL и загружает в MAX через /uploads. Возвращает токен вложения."""
-    # 1) Скачиваем картинку от Vibe
     img_resp = session.get(image_url, timeout=60)
     img_resp.raise_for_status()
     img_bytes = img_resp.content
     print(f"[MAX upload] скачано {len(img_bytes)} байт")
 
-    # 2) Получаем upload_url
     headers = {"Authorization": token}
     up_resp = session.post(f"{MAX_UPLOADS}?type=image", headers=headers, timeout=30)
     up_resp.raise_for_status()
@@ -357,16 +386,13 @@ def upload_image_to_max(token, image_url):
     if not upload_url:
         raise RuntimeError(f"MAX upload: нет url в ответе: {up_data}")
 
-    # 3) Загружаем файл (multipart, поле data)
     files = {"data": ("image.png", img_bytes, "image/png")}
     load_resp = session.post(upload_url, files=files, timeout=120)
     load_resp.raise_for_status()
     load_data = load_resp.json()
 
-    # 4) Извлекаем токен (или весь payload)
     token_value = load_data.get("token")
     if not token_value:
-        # Иногда токен лежит глубже
         for key in ("photos", "image", "data"):
             nested = load_data.get(key)
             if isinstance(nested, dict):
@@ -383,8 +409,7 @@ def upload_image_to_max(token, image_url):
     return token_value
 
 
-def send_to_max(token, chat_id, text, image_token=None, image_url=None):
-    """Отправляет сообщение. Если image_token — с вложением. Если ошибка — fallback на текст."""
+def send_to_max(token, chat_id, text, image_token=None):
     url = f"{MAX_API}?chat_id={chat_id}"
     headers = {"Authorization": token, "Content-Type": "application/json"}
 
@@ -396,13 +421,11 @@ def send_to_max(token, chat_id, text, image_token=None, image_url=None):
 
     resp = session.post(url, headers=headers, json=body, timeout=30)
 
-    # attachment.not.ready — ждём и повторяем
     if resp.status_code == 400 and "attachment.not.ready" in resp.text:
         print("WARN: attachment.not.ready, ждём 5 сек и повторяем", file=sys.stderr)
         time.sleep(5)
         resp = session.post(url, headers=headers, json=body, timeout=30)
 
-    # Если с картинкой не вышло — fallback на текст
     if resp.status_code >= 400 and image_token:
         print(f"WARN: MAX не принял вложение ({resp.status_code}), отправляем только текст", file=sys.stderr)
         body.pop("attachments", None)
@@ -411,7 +434,7 @@ def send_to_max(token, chat_id, text, image_token=None, image_url=None):
     if resp.status_code == 429:
         print("WARN: MAX rate limit, ждём 2 сек", file=sys.stderr)
         time.sleep(2)
-        return send_to_max(token, chat_id, text, image_token=image_token, image_url=image_url)
+        return send_to_max(token, chat_id, text, image_token=image_token)
 
     if resp.status_code >= 400:
         print(f"[MAX] status={resp.status_code}, body={resp.text[:500]}", file=sys.stderr)
@@ -439,6 +462,14 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
         processed += 1
         print(f"Проверяем вакансию {item['key']} (осталось в очереди: {len(queue)})")
 
+        phone = item["phone"]
+
+        # Проверка дубля по телефону в последних постах канала
+        channel_phones = get_recent_channel_phones(max_token, chat_id, count=HISTORY_COUNT)
+        if phone in channel_phones:
+            print(f"WARN: телефон {phone} уже есть в последних {HISTORY_COUNT} постах канала, пропускаем", file=sys.stderr)
+            continue
+
         try:
             rewritten, image_prompt = vibe_rewrite_vacancy(
                 vibe_url, vibe_token, text_model, item["text"]
@@ -457,7 +488,6 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
             print("WARN: рерайт содержит плейсхолдеры, пропускаем", file=sys.stderr)
             continue
 
-        phone = item["phone"]
         if phone not in re.sub(r"\D", "", rewritten):
             print(f"WARN: телефон {phone} не найден, добавляем", file=sys.stderr)
             rewritten = rewritten.rstrip() + f"\n\nТелефон: +7{phone}"
@@ -466,7 +496,6 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
         if len(text) > 4000:
             text = text[:3999] + "…"
 
-        # Картинка: генерируем → загружаем в MAX → получаем токен
         image_token = None
         if image_prompt:
             try:
@@ -479,7 +508,6 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
             except Exception as exc:
                 print(f"WARN: картинка не загружена ({exc}), отправляем без неё", file=sys.stderr)
 
-        # Отправка (с токеном или fallback на текст)
         try:
             send_to_max(max_token, chat_id, text, image_token=image_token)
             print(f"Отправлено: {item['key']} (тел. {item['phone']})")
