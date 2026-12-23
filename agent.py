@@ -30,8 +30,11 @@ MAX_QUEUE_AGE_HOURS = 48
 MAX_QUEUE = 500
 HISTORY_COUNT = 20
 
+# Картинка генерируется не к каждому посту, а раз в N отправленных
+IMAGE_EVERY_N = 3
+
 SLOTS = (
-    (8, 0), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (14, 0), (15, 0),
+    (8, 0), (9, 0), (10, 0), (10, 24),(11, 0), (12, 0), (13, 0), (14, 0), (15, 0),
     (16, 0), (17, 0), (18, 0), (19, 0), (20, 0), (21, 0),
 )
 SLOT_WINDOW_MINUTES = 15
@@ -52,7 +55,7 @@ PLACEHOLDER_MARKERS = (
 )
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/14.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/15.0"
 
 
 def required_env(name):
@@ -120,13 +123,14 @@ def mcp_text(result):
 def load_state():
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not STATE_PATH.exists():
-        return {"seen": [], "seen_phones": [], "queue": [], "last_slot": None}
+        return {"seen": [], "seen_phones": [], "queue": [], "last_slot": None, "sent_count": 0}
     data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
     if not isinstance(data.get("seen"), list):
         raise RuntimeError("Некорректный формат data/seen.json")
     data.setdefault("seen_phones", [])
     data.setdefault("queue", [])
     data.setdefault("last_slot", None)
+    data.setdefault("sent_count", 0)
     return data
 
 
@@ -229,7 +233,6 @@ def current_slot(now):
 
 
 def queue_item_age(item):
-    """Возвращает возраст вакансии в очереди (timedelta) или None, если нет created."""
     created_str = item.get("created")
     if not created_str:
         return None
@@ -468,14 +471,13 @@ def has_placeholder(text):
     return "<" in text and ">" in text
 
 
-def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_token, chat_id):
+def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_token, chat_id, sent_count):
     processed = 0
     while queue:
         item = queue.pop(0)
         processed += 1
         print(f"Проверяем вакансию {item['key']} (осталось в очереди: {len(queue)})")
 
-        # Проверка возраста вакансии в очереди
         age = queue_item_age(item)
         if age is None:
             print("WARN: нет created у вакансии в очереди (старый формат), пропускаем", file=sys.stderr)
@@ -486,7 +488,6 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
 
         phone = item["phone"]
 
-        # Проверка дубля по телефону в последних постах канала
         channel_phones = get_recent_channel_phones(max_token, chat_id, count=HISTORY_COUNT)
         if phone in channel_phones:
             print(f"WARN: телефон {phone} уже есть в последних {HISTORY_COUNT} постах канала, пропускаем", file=sys.stderr)
@@ -518,8 +519,10 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
         if len(text) > 4000:
             text = text[:3999] + "…"
 
+        # Картинка — раз в IMAGE_EVERY_N отправленных постов
         image_token = None
-        if image_prompt:
+        need_image = (sent_count + 1) % IMAGE_EVERY_N == 0
+        if need_image and image_prompt:
             try:
                 image_url = vibe_generate_image(
                     vibe_url, vibe_token, image_model, image_prompt,
@@ -529,6 +532,8 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
                 image_token = upload_image_to_max(max_token, image_url)
             except Exception as exc:
                 print(f"WARN: картинка не загружена ({exc}), отправляем без неё", file=sys.stderr)
+        elif not need_image:
+            print(f"[IMAGE] пропущено (картинка раз в {IMAGE_EVERY_N} постов)")
 
         try:
             send_to_max(max_token, chat_id, text, image_token=image_token)
@@ -543,7 +548,6 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
 
 
 def purge_old_queue(queue):
-    """Одноразовая очистка очереди: удаляем вакансии без created или старше 48 часов."""
     kept = []
     removed = 0
     now = datetime.now(MOSCOW)
@@ -591,8 +595,8 @@ def main():
     known_keys = set(state["seen"])
     known_phones = set(state.get("seen_phones", []))
     queue = state.get("queue", [])
+    sent_count = int(state.get("sent_count", 0))
 
-    # Одноразовая очистка старых вакансий из очереди (в т.ч. без created)
     queue = purge_old_queue(queue)
 
     existing_queue_keys = {item.get("key") for item in queue}
@@ -626,17 +630,20 @@ def main():
         return
 
     processed, sent_item, queue = process_queue(
-        queue, vibe_url, vibe_token, text_model, image_model, max_token, chat_id,
+        queue, vibe_url, vibe_token, text_model, image_model, max_token, chat_id, sent_count,
     )
 
     if sent_item:
         state["seen"] = (state["seen"] + [sent_item["key"]])[-5000:]
         state["seen_phones"] = (state.get("seen_phones", []) + [sent_item["phone"]])[-5000:]
+        sent_count += 1
+        print(f"[IMAGE] sent_count теперь: {sent_count} (следующая картинка при {(sent_count // IMAGE_EVERY_N + 1) * IMAGE_EVERY_N})")
     else:
         print("Не удалось отправить ни одну вакансию из очереди.")
 
     state["queue"] = queue
     state["last_slot"] = slot_key(slot)
+    state["sent_count"] = sent_count
     save_state(state)
     print(f"Просмотрено вакансий: {processed}, в очереди осталось: {len(queue)}")
 
