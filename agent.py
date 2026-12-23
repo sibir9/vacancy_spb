@@ -26,11 +26,12 @@ SOURCES = [
 ]
 
 MAX_AGE_HOURS = 48
+MAX_QUEUE_AGE_HOURS = 48
 MAX_QUEUE = 500
-HISTORY_COUNT = 20  # сколько последних постов канала проверять
+HISTORY_COUNT = 20
 
 SLOTS = (
-    (8, 0), (9, 0), (10, 0), (10, 15),(11, 0), (12, 0), (13, 0), (14, 0), (15, 0),
+    (8, 0), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (14, 0), (15, 0),
     (16, 0), (17, 0), (18, 0), (19, 0), (20, 0), (21, 0),
 )
 SLOT_WINDOW_MINUTES = 15
@@ -51,7 +52,7 @@ PLACEHOLDER_MARKERS = (
 )
 
 session = requests.Session()
-session.headers["User-Agent"] = "SpbVacancyAgent/13.0"
+session.headers["User-Agent"] = "SpbVacancyAgent/14.0"
 
 
 def required_env(name):
@@ -227,6 +228,20 @@ def current_slot(now):
     return None
 
 
+def queue_item_age(item):
+    """Возвращает возраст вакансии в очереди (timedelta) или None, если нет created."""
+    created_str = item.get("created")
+    if not created_str:
+        return None
+    try:
+        created = datetime.fromisoformat(created_str)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=MOSCOW)
+        return datetime.now(MOSCOW) - created
+    except Exception:
+        return None
+
+
 # ---------- Vibe ----------
 
 def vibe_rewrite_vacancy(vibe_url, vibe_token, model, text, max_tokens=512):
@@ -339,10 +354,9 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
     raise RuntimeError(f"Генерация {gen_id} не завершилась за {poll_timeout} сек")
 
 
-# ---------- MAX: история и загрузка ----------
+# ---------- MAX ----------
 
 def get_recent_channel_phones(max_token, chat_id, count=HISTORY_COUNT):
-    """Возвращает множество нормализованных телефонов из последних count постов канала."""
     url = f"{MAX_API}?chat_id={chat_id}&count={count}"
     try:
         resp = session.get(url, headers={"Authorization": max_token}, timeout=30)
@@ -362,7 +376,6 @@ def get_recent_channel_phones(max_token, chat_id, count=HISTORY_COUNT):
         body = msg.get("body") or {}
         if isinstance(body, dict):
             text = body.get("text") or ""
-        # На всякий случай, если структура иная
         if not text:
             text = msg.get("text") or ""
         phone = extract_phone(text)
@@ -462,6 +475,15 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
         processed += 1
         print(f"Проверяем вакансию {item['key']} (осталось в очереди: {len(queue)})")
 
+        # Проверка возраста вакансии в очереди
+        age = queue_item_age(item)
+        if age is None:
+            print("WARN: нет created у вакансии в очереди (старый формат), пропускаем", file=sys.stderr)
+            continue
+        if age > timedelta(hours=MAX_QUEUE_AGE_HOURS):
+            print(f"WARN: вакансия старше {MAX_QUEUE_AGE_HOURS} ч ({age}), пропускаем", file=sys.stderr)
+            continue
+
         phone = item["phone"]
 
         # Проверка дубля по телефону в последних постах канала
@@ -520,6 +542,32 @@ def process_queue(queue, vibe_url, vibe_token, text_model, image_model, max_toke
     return processed, None, queue
 
 
+def purge_old_queue(queue):
+    """Одноразовая очистка очереди: удаляем вакансии без created или старше 48 часов."""
+    kept = []
+    removed = 0
+    now = datetime.now(MOSCOW)
+    for item in queue:
+        created_str = item.get("created")
+        if not created_str:
+            removed += 1
+            continue
+        try:
+            created = datetime.fromisoformat(created_str)
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=MOSCOW)
+            if now - created > timedelta(hours=MAX_QUEUE_AGE_HOURS):
+                removed += 1
+                continue
+        except Exception:
+            removed += 1
+            continue
+        kept.append(item)
+    if removed:
+        print(f"[purge] удалено устаревших вакансий из очереди: {removed}")
+    return kept
+
+
 def main():
     vk_token = required_env("VK_READ_TOKEN")
     max_token = required_env("MAX_BOT_TOKEN")
@@ -543,6 +591,10 @@ def main():
     known_keys = set(state["seen"])
     known_phones = set(state.get("seen_phones", []))
     queue = state.get("queue", [])
+
+    # Одноразовая очистка старых вакансий из очереди (в т.ч. без created)
+    queue = purge_old_queue(queue)
+
     existing_queue_keys = {item.get("key") for item in queue}
 
     posts, errors = collect_posts(vk_token, known_keys, known_phones)
@@ -555,6 +607,7 @@ def main():
             queue.append({
                 "key": post["key"], "text": post["text"],
                 "url": post["url"], "phone": post["phone"],
+                "created": post["created"].isoformat(),
             })
             existing_queue_keys.add(post["key"])
             added += 1
